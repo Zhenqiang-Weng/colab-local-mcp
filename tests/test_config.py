@@ -90,4 +90,136 @@ def test_cli_config_and_mcp_snippet(
     assert shown["max_output_chars"] == 50000
 
     assert server_main(["mcp-config", "--client", "codex"]) == 0
-    assert "[mcp_servers.colab-local]" in capsys.readouterr().out
+    codex_out = capsys.readouterr().out
+    assert "[mcp_servers.colab-local]" in codex_out
+    assert "tool_timeout_sec = 3600" in codex_out
+
+    # --config works AFTER subcommand as well as BEFORE
+    assert server_main(["config", "show", "--config", str(cfg_file)]) == 0
+    shown_after = json.loads(capsys.readouterr().out)
+    assert shown_after["max_output_chars"] == 50000
+    assert shown_after["default_exec_timeout_s"] is None
+    assert shown_after["drive_mount_timeout_s"] is None
+
+    # mcp-config preserves custom --config path in args
+    assert server_main(["mcp-config", "--client", "antigravity", "--config", str(cfg_file)]) == 0
+    snippet = json.loads(capsys.readouterr().out)
+    assert snippet["mcpServers"]["colab-local"]["args"] == ["serve", "--config", str(cfg_file.resolve())]
+
+
+def test_optional_timeouts_and_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_file = tmp_path / "config.json"
+    monkeypatch.delenv("COLAB_MCP_EXEC_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("COLAB_MCP_DRIVE_MOUNT_TIMEOUT_S", raising=False)
+
+    init_config(cfg_file)
+    cfg = load_config(cfg_file)
+    assert cfg.default_exec_timeout_s is None
+    assert cfg.drive_mount_timeout_s is None
+
+    set_config_value("default_exec_timeout_s", "45.5", cfg_file)
+    assert load_config(cfg_file).default_exec_timeout_s == 45.5
+
+    # Env 'none' overrides numeric config file value back to unlimited
+    monkeypatch.setenv("COLAB_MCP_EXEC_TIMEOUT_S", "unlimited")
+    assert load_config(cfg_file).default_exec_timeout_s is None
+
+    monkeypatch.delenv("COLAB_MCP_EXEC_TIMEOUT_S", raising=False)
+    set_config_value("default_exec_timeout_s", "none", cfg_file)
+    assert load_config(cfg_file).default_exec_timeout_s is None
+
+    for bad in ("0", "-10", "nan", "inf"):
+        with pytest.raises(ValueError):
+            set_config_value("default_exec_timeout_s", bad, cfg_file)
+
+
+def test_doctor_offline_and_install_mcp(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg_file = tmp_path / "config.json"
+    init_config(cfg_file)
+
+    assert server_main(["doctor", "--offline", "--json", "--config", str(cfg_file)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is True
+    assert report["offline"] is True
+    check_names = {c["name"] for c in report["checks"]}
+    assert {"python", "mcp_sdk", "google_colab_cli", "config", "proxy", "auth"}.issubset(check_names)
+
+    # Install + idempotent re-run + conflict + uninstall into temp Antigravity config
+    ag_cfg = tmp_path / "mcp_config.json"
+    fake_bin = tmp_path / "colab-local-mcp"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+
+    assert (
+        server_main(
+            [
+                "install-mcp",
+                "--client",
+                "antigravity",
+                "--config-path",
+                str(ag_cfg),
+                "--command",
+                str(fake_bin),
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    dry = json.loads(capsys.readouterr().out)
+    assert dry["action"] == "dry_run"
+    assert not ag_cfg.exists()
+
+    assert (
+        server_main(
+            [
+                "install-mcp",
+                "--client",
+                "antigravity",
+                "--config-path",
+                str(ag_cfg),
+                "--command",
+                str(fake_bin),
+            ]
+        )
+        == 0
+    )
+    created = json.loads(capsys.readouterr().out)
+    assert created["action"] == "created"
+    assert ag_cfg.is_file()
+
+    # Re-running identically is unchanged
+    assert (
+        server_main(
+            [
+                "install-mcp",
+                "--client",
+                "antigravity",
+                "--config-path",
+                str(ag_cfg),
+                "--command",
+                str(fake_bin),
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["action"] == "unchanged"
+
+    # Uninstall cleanly
+    assert (
+        server_main(
+            [
+                "uninstall-mcp",
+                "--client",
+                "antigravity",
+                "--config-path",
+                str(ag_cfg),
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["action"] == "removed"
+    assert "colab-local" not in json.loads(ag_cfg.read_text(encoding="utf-8")).get("mcpServers", {})

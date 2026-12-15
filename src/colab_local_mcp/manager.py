@@ -218,7 +218,9 @@ class ColabManager:
         self.settings_store = settings_store or SettingsStore()
         self.history = history or HistoryLogger()
         self._client_factory = client_factory
-        self._authorized_session_factory = authorized_session_factory or get_authorized_session
+        self._authorized_session_factory = authorized_session_factory or (
+            lambda: get_authorized_session(config=self.config)
+        )
         self._runtime_factory = runtime_factory or self._default_runtime_factory
         self._contents_factory = contents_factory or (lambda s: ContentsClient(s))
         self.drive_manager = drive_manager or DriveMountManager(
@@ -230,7 +232,8 @@ class ColabManager:
             timeout_sec=self.config.drive_mount_timeout_s,
         )
         self.login_manager = login_manager or OAuthLoginManager(
-            config_path=self.config.oauth_config_path
+            config_path=self.config.oauth_config_path,
+            config=self.config,
         )
         self.plots_dir = plots_dir or self.config.plots_dir
         self.max_output_chars = self.config.max_output_chars
@@ -295,7 +298,7 @@ class ColabManager:
     # Authentication & Usage
     # ------------------------------------------------------------------
     def auth_status(self) -> Dict[str, Any]:
-        return inspect_auth_status()
+        return inspect_auth_status(config=self.config)
 
     def auth_login_start(self, open_browser: bool = True) -> Dict[str, Any]:
         return self.login_manager.start_login(open_browser=open_browser)
@@ -488,8 +491,8 @@ class ColabManager:
             if existing.endpoint in live_eps:
                 raise ValueError(
                     f"Session '{clean_name}' already exists and is live. "
-                    "Use `colab_session_ensure` to reuse it, pick another name, "
-                    "or stop it first."
+                    f"Use `colab_session_create(name={clean_name!r}, reuse_if_exists=True)` "
+                    "to reuse it, pick another name, or stop it first."
                 )
             self.store.remove(clean_name)
 
@@ -681,18 +684,45 @@ print("__COLAB_STATUS_JSON__" + json.dumps(res))
             pass
 
         client = self._get_client()
+        already_gone = False
         try:
             client.unassign(s.endpoint)
         except Exception as exc:
-            logger.warning("unassign(%s) returned warning: %s", s.endpoint, exc)
+            status_code = get_status_code(exc)
+            msg_low = str(exc).lower()
+            if status_code == 404 or "not found" in msg_low or "no longer active" in msg_low:
+                already_gone = True
+                logger.info("unassign(%s) reported already gone (%s); pruning local state.", s.endpoint, exc)
+            else:
+                logger.warning(
+                    "unassign(%s) failed (%s); preserving local session record to avoid losing a billable VM.",
+                    s.endpoint,
+                    exc,
+                )
+                return {
+                    "ok": False,
+                    "status": "stop_unconfirmed",
+                    "session": name,
+                    "endpoint": s.endpoint,
+                    "error": str(exc),
+                    "next_step": (
+                        "Remote VM termination could not be confirmed; local session state was preserved "
+                        "so you do not lose track of a potentially billable runtime. Re-run `colab_session_stop` "
+                        "or verify via `colab_session_list` / Google Colab UI."
+                    ),
+                }
 
         self.store.remove(name)
         self.history.log_event(name, "session_terminated", {"reason": "mcp_requested"})
-        return {
+        result: Dict[str, Any] = {
+            "ok": True,
             "status": "stopped",
             "session": name,
             "endpoint": s.endpoint,
         }
+        if already_gone:
+            result["note"] = "Remote assignment was already gone; pruned local state."
+        return result
 
     # ------------------------------------------------------------------
     # Native Google Drive Mount & VM GCP Auth
@@ -700,11 +730,11 @@ print("__COLAB_STATUS_JSON__" + json.dumps(res))
     def drive_status(
         self,
         session: Optional[str] = None,
-        mount_path: str = "/content/drive",
+        mount_path: Optional[str] = None,
         list_root: bool = False,
     ) -> Dict[str, Any]:
         s = self._get_live_session(session)
-        norm_mount = normalize_remote_path(mount_path)
+        norm_mount = normalize_remote_path(mount_path or self.default_drive_mount_path)
         mydrive = posixpath.join(norm_mount, "MyDrive")
         code = f"""
 import json, os, shutil
@@ -750,13 +780,13 @@ print("__COLAB_DRIVE_JSON__" + json.dumps(res))
     def drive_mount_start(
         self,
         session: Optional[str] = None,
-        mount_path: str = "/content/drive",
+        mount_path: Optional[str] = None,
         force_remount: bool = False,
         open_browser: bool = True,
         fast_wait_seconds: float = 25.0,
     ) -> Dict[str, Any]:
         s = self._get_live_session(session)
-        norm_mount = normalize_remote_path(mount_path)
+        norm_mount = normalize_remote_path(mount_path or self.default_drive_mount_path)
 
         if not force_remount:
             status = self.drive_status(session=s.name, mount_path=norm_mount, list_root=False)
@@ -783,7 +813,7 @@ print("__COLAB_DRIVE_JSON__" + json.dumps(res))
         )
 
     def drive_mount_complete(
-        self, session: Optional[str] = None, timeout_seconds: float = 120.0
+        self, session: Optional[str] = None, timeout_seconds: Optional[float] = None
     ) -> Dict[str, Any]:
         s = self._get_live_session(session)
         result = self.drive_manager.complete_mount(
@@ -794,7 +824,7 @@ print("__COLAB_DRIVE_JSON__" + json.dumps(res))
             try:
                 status = self.drive_status(
                     session=s.name,
-                    mount_path=result.get("mount_path", "/content/drive"),
+                    mount_path=result.get("mount_path", self.default_drive_mount_path),
                     list_root=False,
                 )
                 result["verified_mounted"] = bool(status.get("mounted"))
@@ -815,10 +845,15 @@ print("__COLAB_DRIVE_JSON__" + json.dumps(res))
         return self.gcp_auth_manager.start_auth(s, open_browser=open_browser)
 
     def gcp_auth_complete(
-        self, verification_code: str, session: Optional[str] = None
+        self,
+        verification_code: str,
+        session: Optional[str] = None,
+        timeout_seconds: Optional[float] = None,
     ) -> Dict[str, Any]:
         s = self._get_live_session(session)
-        return self.gcp_auth_manager.complete_auth(s.name, verification_code)
+        return self.gcp_auth_manager.complete_auth(
+            s.name, verification_code, timeout_seconds=timeout_seconds
+        )
 
     # ------------------------------------------------------------------
     # Code, Notebook, and Package Execution
@@ -882,19 +917,20 @@ print("__COLAB_DRIVE_JSON__" + json.dumps(res))
         code: str,
         session: Optional[str] = None,
         env: Optional[Dict[str, str]] = None,
-        timeout_seconds: float = 120.0,
+        timeout_seconds: Optional[float] = None,
         save_images: bool = True,
     ) -> Dict[str, Any]:
         s = self._get_live_session(session)
         prelude = _build_env_prelude(env)
         full_code = prelude + code
+        eff_timeout = self.default_exec_timeout_s if timeout_seconds is None else timeout_seconds
 
         runtime = self._runtime_factory(s)
         try:
             outputs = runtime.execute_code(
                 full_code,
                 allow_stdin=False,
-                timeout=timeout_seconds if timeout_seconds and timeout_seconds > 0 else None,
+                timeout=eff_timeout if eff_timeout and eff_timeout > 0 else None,
             )
         finally:
             try:
@@ -911,7 +947,7 @@ print("__COLAB_DRIVE_JSON__" + json.dumps(res))
         local_path: str,
         session: Optional[str] = None,
         env: Optional[Dict[str, str]] = None,
-        timeout_seconds: float = 300.0,
+        timeout_seconds: Optional[float] = None,
         save_notebook_outputs: bool = False,
     ) -> Dict[str, Any]:
         p = Path(local_path).expanduser().resolve()
@@ -929,9 +965,10 @@ print("__COLAB_DRIVE_JSON__" + json.dumps(res))
         # Execute Jupyter Notebook cell by cell on the persistent remote kernel
         s = self._get_live_session(session)
         nb = nbformat.read(str(p), as_version=4)
+        eff_timeout = self.default_exec_timeout_s if timeout_seconds is None else timeout_seconds
         prelude = _build_env_prelude(env)
         if prelude:
-            self.exec_code(prelude, session=s.name, timeout_seconds=30, save_images=False)
+            self.exec_code(prelude, session=s.name, timeout_seconds=eff_timeout, save_images=False)
 
         cell_results: List[Dict[str, Any]] = []
         failed_cell: Optional[int] = None
@@ -944,7 +981,7 @@ print("__COLAB_DRIVE_JSON__" + json.dumps(res))
                 outputs = runtime.execute_code(
                     cell.source,
                     allow_stdin=False,
-                    timeout=timeout_seconds if timeout_seconds and timeout_seconds > 0 else None,
+                    timeout=eff_timeout if eff_timeout and eff_timeout > 0 else None,
                 )
                 if save_notebook_outputs:
                     cell.outputs = []
@@ -1004,7 +1041,7 @@ print("__COLAB_DRIVE_JSON__" + json.dumps(res))
         packages: Optional[List[str]] = None,
         requirements_file: Optional[str] = None,
         session: Optional[str] = None,
-        timeout_seconds: float = 300.0,
+        timeout_seconds: Optional[float] = None,
     ) -> Dict[str, Any]:
         s = self._get_live_session(session)
         args: List[str] = []

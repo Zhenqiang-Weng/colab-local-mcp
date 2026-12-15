@@ -1,0 +1,28 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Zhenqiang-Weng/colab-local-mcp",
+  "title": "Google Colab Local MCP",
+  "description": "Local MCP server connecting AI coding agents to Google Colab GPU/TPU/CPU runtimes, browser Colab UI, native Google Drive mounting, VM GCP auth, and detached background jobs.",
+  "version": "0.3.0",
+  "repository": {
+    "url": "https://github.com/Zhenqiang-Weng/colab-local-mcp",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "colab-local-mcp",
+      "version": "0.3.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "serve"
+        }
+      ]
+    }
+  ]
+}

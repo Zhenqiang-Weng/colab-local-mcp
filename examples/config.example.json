@@ -10,7 +10,7 @@
   "auto_detect_system_proxy": true,
   "http_proxy": null,
   "https_proxy": null,
-  "default_exec_timeout_s": 120.0,
-  "drive_mount_timeout_s": 600.0,
+  "default_exec_timeout_s": null,
+  "drive_mount_timeout_s": null,
   "token_refresh_margin_minutes": 5.0
 }

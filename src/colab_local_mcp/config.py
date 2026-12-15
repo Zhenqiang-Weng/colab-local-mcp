@@ -22,8 +22,8 @@ DEFAULT_COLAB_HOST = "https://colab.research.google.com"
 DEFAULT_DRIVE_MOUNT_PATH = "/content/drive"
 DEFAULT_REMOTE_JOBS_ROOT = "/content/.colab_mcp_jobs"
 DEFAULT_MAX_OUTPUT_CHARS = 30_000
-DEFAULT_EXEC_TIMEOUT_S = 120.0
-DEFAULT_DRIVE_MOUNT_TIMEOUT_S = 600.0
+DEFAULT_EXEC_TIMEOUT_S: float | None = None
+DEFAULT_DRIVE_MOUNT_TIMEOUT_S: float | None = None
 DEFAULT_TOKEN_REFRESH_MARGIN_MIN = 5.0
 
 CONFIG_SCHEMA: dict[str, dict[str, Any]] = {
@@ -83,14 +83,14 @@ CONFIG_SCHEMA: dict[str, dict[str, Any]] = {
         "description": "Optional explicit HTTPS proxy URL applied when HTTPS_PROXY env var is unset.",
     },
     "default_exec_timeout_s": {
-        "type": "float",
+        "type": "optional_float",
         "env": "COLAB_MCP_EXEC_TIMEOUT_S",
-        "description": "Default timeout in seconds for `colab_exec`.",
+        "description": "Optional default timeout in seconds for `colab_exec` / `colab_exec_file` / `colab_install` (null = no timeout cap).",
     },
     "drive_mount_timeout_s": {
-        "type": "float",
+        "type": "optional_float",
         "env": "COLAB_MCP_DRIVE_MOUNT_TIMEOUT_S",
-        "description": "Timeout in seconds waiting for interactive Google Drive consent.",
+        "description": "Optional timeout in seconds waiting for interactive Google Drive / GCP consent (null = no timeout cap).",
     },
     "token_refresh_margin_minutes": {
         "type": "float",
@@ -132,6 +132,14 @@ def _parse_positive_float(raw: Any, name: str) -> float:
     return val
 
 
+def _parse_optional_positive_float(raw: Any, name: str) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str) and raw.strip().lower() in ("", "null", "none", "unlimited", "off"):
+        return None
+    return _parse_positive_float(raw, name)
+
+
 def _parse_positive_int(raw: Any, name: str, *, minimum: int = 1) -> int:
     if isinstance(raw, bool):
         raise ValueError(f"{name} must be an integer, got {raw!r}")
@@ -168,8 +176,8 @@ class ColabMcpConfig:
     auto_detect_system_proxy: bool = True
     http_proxy: str | None = None
     https_proxy: str | None = None
-    default_exec_timeout_s: float = DEFAULT_EXEC_TIMEOUT_S
-    drive_mount_timeout_s: float = DEFAULT_DRIVE_MOUNT_TIMEOUT_S
+    default_exec_timeout_s: float | None = DEFAULT_EXEC_TIMEOUT_S
+    drive_mount_timeout_s: float | None = DEFAULT_DRIVE_MOUNT_TIMEOUT_S
     token_refresh_margin_minutes: float = DEFAULT_TOKEN_REFRESH_MARGIN_MIN
     config_file: Path = DEFAULT_CONFIG_PATH
 
@@ -221,16 +229,23 @@ def load_config(
     cfg_path = resolve_config_path(config_path)
     file_data = _read_config_file(cfg_path)
 
-    def _pick(key: str, env_name: str | None, default: Any = None) -> Any:
-        if key in overrides and overrides[key] is not None:
-            return overrides[key]
+    def _pick(key: str, env_name: str | None, default: Any = None, *, allow_null: bool = False) -> Any:
+        if key in overrides:
+            if overrides[key] is not None or allow_null:
+                return overrides[key]
         if env_name:
             env_val = os.environ.get(env_name)
             if env_val is not None and env_val.strip():
-                return env_val.strip()
-        if key in file_data and file_data[key] is not None:
+                stripped = env_val.strip()
+                if allow_null and stripped.lower() in ("null", "none", "unlimited", "off"):
+                    return None
+                return stripped
+        if key in file_data:
             val = file_data[key]
-            if not isinstance(val, str) or val.strip():
+            if val is None:
+                if allow_null:
+                    return None
+            elif not isinstance(val, str) or val.strip():
                 return val
         return default
 
@@ -262,12 +277,22 @@ def load_config(
     http_proxy = str(http_proxy_raw).strip() if http_proxy_raw else None
     https_proxy = str(https_proxy_raw).strip() if https_proxy_raw else None
 
-    default_exec_timeout_s = _parse_positive_float(
-        _pick("default_exec_timeout_s", "COLAB_MCP_EXEC_TIMEOUT_S", DEFAULT_EXEC_TIMEOUT_S),
+    default_exec_timeout_s = _parse_optional_positive_float(
+        _pick(
+            "default_exec_timeout_s",
+            "COLAB_MCP_EXEC_TIMEOUT_S",
+            DEFAULT_EXEC_TIMEOUT_S,
+            allow_null=True,
+        ),
         "default_exec_timeout_s",
     )
-    drive_mount_timeout_s = _parse_positive_float(
-        _pick("drive_mount_timeout_s", "COLAB_MCP_DRIVE_MOUNT_TIMEOUT_S", DEFAULT_DRIVE_MOUNT_TIMEOUT_S),
+    drive_mount_timeout_s = _parse_optional_positive_float(
+        _pick(
+            "drive_mount_timeout_s",
+            "COLAB_MCP_DRIVE_MOUNT_TIMEOUT_S",
+            DEFAULT_DRIVE_MOUNT_TIMEOUT_S,
+            allow_null=True,
+        ),
         "drive_mount_timeout_s",
     )
     token_refresh_margin_minutes = _parse_positive_float(
@@ -322,6 +347,8 @@ def parse_config_value(key: str, raw_value: str) -> Any:
     stripped = raw_value.strip()
     if kind in ("optional_path", "optional_str") and stripped.lower() in ("", "null", "none"):
         return None
+    if kind == "optional_float":
+        return _parse_optional_positive_float(stripped, key)
     if kind == "enum(oauth2|adc)":
         low = stripped.lower()
         if low not in ("oauth2", "adc"):

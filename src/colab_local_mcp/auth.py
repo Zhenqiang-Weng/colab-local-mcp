@@ -35,20 +35,24 @@ from colab_cli.auth import (
     _remove_legacy_token,
     _save_token_to_keyring,
 )
-from colab_local_mcp.config import load_config
+from colab_local_mcp.config import ColabMcpConfig, load_config
 
 logger = logging.getLogger(__name__)
 
-LOGIN_TTL_SECONDS = 600.0
+LOGIN_TTL_SECONDS: Optional[float] = None
 
 
 class AuthRequiredError(RuntimeError):
     """Raised when no valid cached Colab credentials exist."""
 
 
-def load_client_oauth_config(config_path: Optional[str] = None) -> Dict[str, Any]:
+def load_client_oauth_config(
+    config_path: Optional[str] = None,
+    *,
+    config: Optional[ColabMcpConfig] = None,
+) -> Dict[str, Any]:
     """Load user OAuth config if present, falling back to google-colab-cli's bundled config."""
-    configured = config_path or load_config().oauth_config_path
+    configured = config_path or (config.oauth_config_path if config is not None else load_config().oauth_config_path)
     path = os.path.expanduser(configured or "~/.colab-cli-oauth-config.json")
     if os.path.exists(path):
         with open(path, "r", encoding="utf-8") as f:
@@ -63,8 +67,8 @@ def load_client_oauth_config(config_path: Optional[str] = None) -> Dict[str, Any
     )
 
 
-def get_auth_provider() -> AuthProvider:
-    raw = load_config().auth_provider
+def get_auth_provider(config: Optional[ColabMcpConfig] = None) -> AuthProvider:
+    raw = config.auth_provider if config is not None else load_config().auth_provider
     if raw == "adc":
         return AuthProvider.ADC
     return AuthProvider.OAUTH2
@@ -72,9 +76,11 @@ def get_auth_provider() -> AuthProvider:
 
 def load_raw_credentials_non_interactive(
     provider: Optional[AuthProvider] = None,
+    *,
+    config: Optional[ColabMcpConfig] = None,
 ) -> Credentials:
     """Load and refresh Google credentials without ever prompting stdin."""
-    active_provider = provider or get_auth_provider()
+    active_provider = provider or get_auth_provider(config=config)
 
     if active_provider == AuthProvider.ADC:
         try:
@@ -148,17 +154,23 @@ def load_raw_credentials_non_interactive(
 
 def get_authorized_session(
     provider: Optional[AuthProvider] = None,
+    *,
+    config: Optional[ColabMcpConfig] = None,
 ) -> auth_requests.AuthorizedSession:
     """Return a google-auth AuthorizedSession ready for Colab API requests."""
-    creds = load_raw_credentials_non_interactive(provider=provider)
+    creds = load_raw_credentials_non_interactive(provider=provider, config=config)
     return auth_requests.AuthorizedSession(creds)
 
 
-def inspect_auth_status(provider: Optional[AuthProvider] = None) -> Dict[str, Any]:
+def inspect_auth_status(
+    provider: Optional[AuthProvider] = None,
+    *,
+    config: Optional[ColabMcpConfig] = None,
+) -> Dict[str, Any]:
     """Inspect current Colab authentication status and query Google tokeninfo."""
-    active_provider = provider or get_auth_provider()
+    active_provider = provider or get_auth_provider(config=config)
     try:
-        creds = load_raw_credentials_non_interactive(provider=active_provider)
+        creds = load_raw_credentials_non_interactive(provider=active_provider, config=config)
     except AuthRequiredError as exc:
         return {
             "authenticated": False,
@@ -203,13 +215,21 @@ class _PendingLogin:
 class OAuthLoginManager:
     """Manages non-blocking two-step OAuth2 sign-in for Colab CLI credentials."""
 
-    def __init__(self, config_path: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        config_path: Optional[str] = None,
+        *,
+        config: Optional[ColabMcpConfig] = None,
+        login_ttl_seconds: Optional[float] = LOGIN_TTL_SECONDS,
+    ) -> None:
         self._config_path = config_path
+        self._config = config
+        self._login_ttl_seconds = login_ttl_seconds
         self._lock = threading.Lock()
         self._pending: Optional[_PendingLogin] = None
 
     def start_login(self, open_browser: bool = True) -> Dict[str, Any]:
-        client_config = load_client_oauth_config(self._config_path)
+        client_config = load_client_oauth_config(self._config_path, config=self._config)
         flow = InstalledAppFlow.from_client_config(client_config, PUBLIC_SCOPES)
         flow.redirect_uri = REMOTE_REDIRECT_URI
         auth_url, _ = flow.authorization_url(prompt="consent", token_usage="remote")
@@ -250,10 +270,13 @@ class OAuthLoginManager:
                 raise RuntimeError(
                     "No pending login flow. Call `colab_auth_login_start` first."
                 )
-            if time.monotonic() - pending.created_at > LOGIN_TTL_SECONDS:
+            if (
+                self._login_ttl_seconds is not None
+                and time.monotonic() - pending.created_at > self._login_ttl_seconds
+            ):
                 self._pending = None
                 raise TimeoutError(
-                    "Pending login flow expired (>10 minutes). "
+                    f"Pending login flow expired (>{int(self._login_ttl_seconds)}s). "
                     "Call `colab_auth_login_start` again."
                 )
             self._pending = None
@@ -263,6 +286,6 @@ class OAuthLoginManager:
         _save_token_to_keyring(creds.to_json())
         _remove_legacy_token()
 
-        status = inspect_auth_status(provider=AuthProvider.OAUTH2)
+        status = inspect_auth_status(provider=AuthProvider.OAUTH2, config=self._config)
         status["status"] = "authenticated"
         return status

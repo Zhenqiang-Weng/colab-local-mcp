@@ -1,22 +1,32 @@
 """MCP Server exposing Google Colab runtimes, browser Colab handoff, native Drive mounting,
 VM GCP auth, async background jobs, and file transfer tools.
 
-Built on the official `mcp` Python SDK (2.x `MCPServer`) and `google-colab-cli`.
+Supports both `mcp` 2.x (`MCPServer`) and `mcp` 1.x (`FastMCP`) while keeping CLI helpers
+(`--help`, `--version`, `config`, `mcp-config`, `install-mcp`, `doctor --offline`) fast and
+decoupled from heavyweight runtime imports.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import importlib.metadata
+import inspect
 import json
 import logging
-import shutil
+import os
 import sys
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
-from mcp.server.mcpserver import MCPServer
-
+from colab_local_mcp import __version__
+from colab_local_mcp.client_config import (
+    SUPPORTED_CLIENTS,
+    install_mcp_client,
+    render_snippet,
+    resolve_executable,
+    uninstall_mcp_client,
+)
 from colab_local_mcp.config import (
     CONFIG_SCHEMA,
     ColabMcpConfig,
@@ -26,8 +36,14 @@ from colab_local_mcp.config import (
     set_config_value,
     unset_config_value,
 )
-from colab_local_mcp.manager import ColabManager
-from colab_local_mcp.proxy import ensure_proxy_env
+from colab_local_mcp.proxy import detect_system_proxies, ensure_proxy_env
+
+if TYPE_CHECKING:
+    from colab_local_mcp.manager import ColabManager
+
+DEFAULT_SERVER_NAME = "colab-local"
+CODEX_STARTUP_TIMEOUT_SEC = 20
+CODEX_TOOL_TIMEOUT_SEC = 3600
 
 SERVER_INSTRUCTIONS = """\
 Local Google Colab MCP Server connecting AI agents to Google Colab cloud runtimes
@@ -48,7 +64,7 @@ Recommended workflow:
 4. Use `colab_session_url(session=..., open_browser=True)` whenever you want to open
    the exact same live VM in browser Google Colab UI.
 5. For long-running data pipelines or GPU training, prefer `colab_job_start` +
-   `colab_job_status` / `colab_job_logs` so MCP calls never time out.
+   `colab_job_status` / `colab_job_logs` so MCP calls stay asynchronous and resumable.
 6. Always call `colab_session_stop` when finished to save Compute Units.
 """
 
@@ -65,6 +81,36 @@ def _configure_logging() -> None:
 
 def _dump_json(payload: Any) -> str:
     return json.dumps(payload, ensure_ascii=False, indent=2, default=str)
+
+
+def _resolve_mcp_server_class() -> tuple[Any, str]:
+    """Import MCPServer (mcp 2.x) with graceful fallback to FastMCP (mcp 1.x)."""
+    try:
+        from mcp.server.mcpserver import MCPServer  # type: ignore[import-not-found]
+
+        return MCPServer, "mcp.server.mcpserver.MCPServer"
+    except ImportError:
+        from mcp.server.fastmcp import FastMCP  # type: ignore[import-not-found]
+
+        return FastMCP, "mcp.server.fastmcp.FastMCP"
+
+
+def _build_mcp_instance() -> Any:
+    server_cls, _ = _resolve_mcp_server_class()
+    sig = inspect.signature(server_cls.__init__)
+    params = sig.parameters
+    accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+    kwargs: dict[str, Any] = {"name": "colab-local-mcp"}
+    optional_kwargs = {
+        "title": "Google Colab Local MCP",
+        "instructions": SERVER_INSTRUCTIONS,
+        "version": __version__,
+    }
+    for key, val in optional_kwargs.items():
+        if accepts_varkw or key in params:
+            kwargs[key] = val
+    return server_cls(**kwargs)
 
 
 async def _run_sync(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> str:
@@ -87,8 +133,10 @@ async def _run_sync(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> str:
 def create_server(
     manager: Optional[ColabManager] = None,
     config: Optional[ColabMcpConfig] = None,
-) -> MCPServer:
-    """Create and configure the MCPServer with all Colab + Drive tools."""
+) -> Any:
+    """Create and configure the MCP server with all Colab + Drive tools."""
+    from colab_local_mcp.manager import ColabManager
+
     cfg = config or (manager.config if manager is not None else load_config())
     ensure_proxy_env(
         http_proxy=cfg.http_proxy,
@@ -96,13 +144,7 @@ def create_server(
         auto_detect=cfg.auto_detect_system_proxy,
     )
     mgr = manager or ColabManager(config=cfg)
-
-    mcp = MCPServer(
-        name="colab-local-mcp",
-        title="Google Colab Local MCP",
-        instructions=SERVER_INSTRUCTIONS,
-        version="0.2.0",
-    )
+    mcp = _build_mcp_instance()
 
     # ------------------------------------------------------------------
     # Authentication & Account Usage
@@ -206,7 +248,7 @@ def create_server(
     @mcp.tool()
     async def colab_drive_status(
         session: Optional[str] = None,
-        mount_path: str = "/content/drive",
+        mount_path: Optional[str] = None,
         list_root: bool = False,
     ) -> str:
         """Check whether Google Drive is mounted on the Colab VM, report free/used space,
@@ -221,11 +263,11 @@ def create_server(
     @mcp.tool()
     async def colab_drive_mount_start(
         session: Optional[str] = None,
-        mount_path: str = "/content/drive",
+        mount_path: Optional[str] = None,
         force_remount: bool = False,
         open_browser: bool = True,
     ) -> str:
-        """Mount Google Drive onto the Colab VM at `mount_path` (default `/content/drive`).
+        """Mount Google Drive onto the Colab VM at `mount_path` (defaults to configured `drive_mount_path`).
 
         Uses Google Colab's native `dfs_ephemeral` credentials-propagation handshake:
         - If already mounted or already authorized, returns `status="already_mounted"` or
@@ -244,10 +286,10 @@ def create_server(
 
     @mcp.tool()
     async def colab_drive_mount_complete(
-        session: Optional[str] = None, timeout_seconds: float = 120.0
+        session: Optional[str] = None, timeout_seconds: Optional[float] = None
     ) -> str:
         """Finish a pending Google Drive mount after the user clicked Allow in their browser.
-        Propagates the credentials to the VM and verifies `/content/drive/MyDrive` is ready."""
+        Propagates the credentials to the VM and verifies `MyDrive` is ready."""
         return await _run_sync(
             mgr.drive_mount_complete,
             session=session,
@@ -275,13 +317,16 @@ def create_server(
 
     @mcp.tool()
     async def colab_gcp_auth_complete(
-        verification_code: str, session: Optional[str] = None
+        verification_code: str,
+        session: Optional[str] = None,
+        timeout_seconds: Optional[float] = None,
     ) -> str:
         """Complete VM-side GCP authentication by submitting the verification code from Google."""
         return await _run_sync(
             mgr.gcp_auth_complete,
             verification_code=verification_code,
             session=session,
+            timeout_seconds=timeout_seconds,
         )
 
     # ------------------------------------------------------------------
@@ -292,10 +337,11 @@ def create_server(
         code: str,
         session: Optional[str] = None,
         env: Optional[Dict[str, str]] = None,
-        timeout_seconds: float = 120.0,
+        timeout_seconds: Optional[float] = None,
     ) -> str:
         """Execute Python (or IPython `!cmd` / `%%bash`) on the session's persistent Jupyter
-        kernel. Imports and variables persist across calls until kernel restart or stop."""
+        kernel. Imports and variables persist across calls until kernel restart or stop.
+        Defaults to configured `default_exec_timeout_s` (null = no timeout cap)."""
         return await _run_sync(
             mgr.exec_code,
             code=code,
@@ -309,7 +355,7 @@ def create_server(
         local_path: str,
         session: Optional[str] = None,
         env: Optional[Dict[str, str]] = None,
-        timeout_seconds: float = 300.0,
+        timeout_seconds: Optional[float] = None,
         save_notebook_outputs: bool = False,
     ) -> str:
         """Execute a local `.py` script or `.ipynb` notebook on the remote Colab kernel
@@ -329,7 +375,7 @@ def create_server(
         packages: Optional[List[str]] = None,
         requirements_file: Optional[str] = None,
         session: Optional[str] = None,
-        timeout_seconds: float = 300.0,
+        timeout_seconds: Optional[float] = None,
     ) -> str:
         """Install Python packages on the remote Colab VM (prefers `uv pip install --system`
         and automatically falls back to `pip`)."""
@@ -352,7 +398,7 @@ def create_server(
         workdir: str = "/content",
         env: Optional[Dict[str, str]] = None,
     ) -> str:
-        """Launch a detached background shell command on the Colab VM (survives MCP timeouts).
+        """Launch a detached background shell command on the Colab VM.
         Use `colab_job_status`, `colab_job_logs`, and `colab_job_cancel` to manage it."""
         return await _run_sync(
             mgr.job_start,
@@ -440,99 +486,423 @@ def create_server(
     return mcp
 
 
-def _resolve_mcp_command() -> str:
-    found = shutil.which("colab-local-mcp")
-    if found:
-        return found
-    candidate = Path(sys.executable).resolve().parent / "colab-local-mcp"
-    if candidate.is_file():
-        return str(candidate)
-    return "colab-local-mcp"
+def _pkg_version(dist_name: str) -> str | None:
+    try:
+        return importlib.metadata.version(dist_name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
 
 
-def _render_mcp_snippet(client: str, command: str) -> str:
-    if client == "codex":
-        return f'[mcp_servers.colab-local]\ncommand = "{command}"\nargs = []\n'
-    if client == "opencode":
-        return json.dumps(
-            {"mcp": {"servers": {"colab-local": {"type": "local", "command": [command]}}}},
-            indent=2,
+def _run_doctor(config_arg: str | None, *, offline: bool) -> dict[str, Any]:
+    checks: list[dict[str, Any]] = []
+
+    def add(name: str, status: str, detail: str, fix: str | None = None, **extra: Any) -> None:
+        item: dict[str, Any] = {"name": name, "status": status, "detail": detail}
+        if fix:
+            item["fix"] = fix
+        item.update(extra)
+        checks.append(item)
+
+    # 1. Python
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    add("python", "pass" if sys.version_info >= (3, 12) else "fail", f"Python {py_ver} ({sys.executable})")
+
+    # 2. MCP SDK
+    mcp_ver = _pkg_version("mcp")
+    try:
+        _, cls_name = _resolve_mcp_server_class()
+        add("mcp_sdk", "pass", f"mcp {mcp_ver or 'installed'} ({cls_name})")
+    except Exception as exc:
+        add(
+            "mcp_sdk",
+            "fail",
+            f"Unable to import MCP server SDK: {exc}",
+            fix="Install dependencies with `uv tool install colab-local-mcp` or `pip install colab-local-mcp`.",
         )
-    return json.dumps(
-        {"mcpServers": {"colab-local": {"command": command, "args": []}}},
-        indent=2,
+
+    # 3. google-colab-cli
+    colab_cli_ver = _pkg_version("google-colab-cli")
+    if colab_cli_ver:
+        add("google_colab_cli", "pass", f"google-colab-cli {colab_cli_ver}")
+    else:
+        try:
+            import colab_cli  # noqa: F401
+
+            add("google_colab_cli", "pass", "colab_cli importable")
+        except Exception as exc:
+            add(
+                "google_colab_cli",
+                "fail",
+                f"google-colab-cli unavailable: {exc}",
+                fix="Reinstall colab-local-mcp so google-colab-cli is available in this environment.",
+            )
+
+    # 4. Config
+    cfg: ColabMcpConfig | None = None
+    try:
+        cfg = load_config(config_arg)
+        add(
+            "config",
+            "pass",
+            f"Loaded config (provider={cfg.auth_provider}, file={cfg.config_file}, exists={cfg.config_file.is_file()})",
+            config_file=str(cfg.config_file),
+            auth_provider=cfg.auth_provider,
+            default_exec_timeout_s=cfg.default_exec_timeout_s,
+            drive_mount_timeout_s=cfg.drive_mount_timeout_s,
+        )
+    except Exception as exc:
+        add(
+            "config",
+            "fail",
+            f"Invalid configuration: {exc}",
+            fix="Fix your config.json or run `colab-local-mcp config init --force`.",
+        )
+
+    # 5. Executable path
+    exe = resolve_executable("colab-local-mcp")
+    exe_exists = Path(exe).is_file() and os.access(exe, os.X_OK)
+    add(
+        "executable",
+        "pass" if exe_exists else "warn",
+        f"Resolved binary: {exe}" if exe_exists else f"Binary '{exe}' not found on PATH / venv bin",
+        fix=None if exe_exists else "Install with `uv tool install .` or pass `--command /abs/path/colab-local-mcp`.",
+        executable=exe,
     )
+
+    # 6. Proxy detection
+    env_proxies = {
+        k: os.environ[k]
+        for k in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "ALL_PROXY")
+        if os.environ.get(k)
+    }
+    sys_proxies = detect_system_proxies()
+    if env_proxies:
+        add("proxy", "pass", f"Environment proxy configured: {', '.join(sorted(env_proxies))}")
+    elif sys_proxies:
+        add("proxy", "pass", f"System proxy detected ({', '.join(sorted(sys_proxies))}); auto-mirrored at runtime.")
+    else:
+        add("proxy", "pass", "Direct connection (no HTTP/HTTPS proxy detected).")
+
+    # 7. Live auth & Colab API (unless --offline)
+    if offline:
+        add("auth", "skip", "Skipped live authentication check (--offline).")
+        add("colab_api", "skip", "Skipped live Colab API check (--offline).")
+    elif cfg is not None:
+        from colab_local_mcp.manager import ColabManager
+
+        mgr = ColabManager(config=cfg)
+        auth_info = mgr.auth_status()
+        if auth_info.get("authenticated"):
+            email = auth_info.get("email") or "authenticated"
+            add(
+                "auth",
+                "pass",
+                f"Signed in ({auth_info.get('provider')}: {email})",
+                email=auth_info.get("email"),
+                provider=auth_info.get("provider"),
+            )
+            try:
+                sessions_info = mgr.list_sessions()
+                n_local = len(sessions_info.get("sessions", []))
+                n_unattached = len(sessions_info.get("unattached_remote_assignments", []))
+                add(
+                    "colab_api",
+                    "pass",
+                    f"Colab API reachable ({n_local} attached session(s), {n_unattached} unattached remote runtime(s)).",
+                    attached_sessions=n_local,
+                    unattached_remote=n_unattached,
+                )
+            except Exception as exc:
+                add(
+                    "colab_api",
+                    "fail",
+                    f"Colab API request failed: {exc}",
+                    fix="Check network/proxy settings (`colab-local-mcp config show`) or re-authenticate.",
+                )
+        else:
+            add(
+                "auth",
+                "fail",
+                auth_info.get("error") or "Not authenticated with Google Colab.",
+                fix="Run `colab-local-mcp auth login` (or call `colab_auth_login_start` inside your MCP client).",
+                provider=auth_info.get("provider"),
+            )
+            add("colab_api", "skip", "Skipped Colab API check because authentication is missing.")
+
+    ok = all(c["status"] != "fail" for c in checks)
+    return {
+        "ok": ok,
+        "version": __version__,
+        "offline": offline,
+        "checks": checks,
+    }
+
+
+def _print_doctor_human(report: dict[str, Any]) -> None:
+    print(f"colab-local-mcp {report['version']} doctor ({'offline' if report['offline'] else 'live'})")
+    for chk in report["checks"]:
+        badge = chk["status"].upper().ljust(4)
+        print(f"  [{badge}] {chk['name']}: {chk['detail']}")
+        if chk.get("fix"):
+            print(f"         Fix: {chk['fix']}")
+    print("Status: READY" if report["ok"] else "Status: ACTION REQUIRED")
+
+
+def _build_mcp_args(config_arg: str | None) -> list[str]:
+    if not config_arg:
+        return []
+    abs_cfg = str(Path(config_arg).expanduser().resolve())
+    return ["serve", "--config", abs_cfg]
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    cfg_parent = argparse.ArgumentParser(add_help=False)
+    cfg_parent.add_argument(
+        "--config",
+        default=argparse.SUPPRESS,
+        help="Override config.json path (works before or after the subcommand).",
+    )
+
+    ap = argparse.ArgumentParser(
+        prog="colab-local-mcp",
+        description="Local Google Colab + Drive MCP server and CLI utility.",
+    )
+    ap.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+    ap.add_argument(
+        "--config",
+        default=None,
+        help="Override config.json path (works before or after the subcommand).",
+    )
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser(
+        "serve",
+        parents=[cfg_parent],
+        help="Run the stdio MCP server (default when invoked with no arguments).",
+    )
+
+    p_doc = sub.add_parser(
+        "doctor",
+        parents=[cfg_parent],
+        help="Verify Python, MCP SDK, config, proxy, Google auth, and Colab API connectivity.",
+    )
+    p_doc.add_argument("--offline", action="store_true", help="Skip live Google OAuth and Colab API checks.")
+    p_doc.add_argument("--json", action="store_true", help="Emit structured JSON output.")
+
+    p_auth = sub.add_parser("auth", parents=[cfg_parent], help="Check status or sign in to Google Colab.")
+    asub = p_auth.add_subparsers(dest="acmd", required=True)
+    asub.add_parser("status", parents=[cfg_parent], help="Check cached Colab OAuth2/ADC credentials.")
+    p_alogin = asub.add_parser("login", parents=[cfg_parent], help="Sign in to Google Colab via OAuth2.")
+    p_alogin.add_argument("--no-browser", action="store_true", help="Do not automatically open the browser.")
+    p_alogin.add_argument("--code", default=None, help="Supply authorization code non-interactively.")
+
+    p_sess = sub.add_parser("sessions", parents=[cfg_parent], help="Inspect active Colab runtimes.")
+    ssub = p_sess.add_subparsers(dest="scmd")
+    ssub.add_parser("list", parents=[cfg_parent], help="List attached and unattached live Colab sessions.")
+
+    sub.add_parser("usage", parents=[cfg_parent], help="Show Google Colab Compute Units (CCU) balance.")
+
+    p_cfg = sub.add_parser("config", parents=[cfg_parent], help="View or edit colab-local-mcp configuration.")
+    csub = p_cfg.add_subparsers(dest="ccmd", required=True)
+    csub.add_parser("show", parents=[cfg_parent], help="Show active merged configuration.")
+    csub.add_parser("path", parents=[cfg_parent], help="Print active config.json path.")
+    csub.add_parser("keys", parents=[cfg_parent], help="List supported configuration keys and environment variables.")
+    p_cinit = csub.add_parser("init", parents=[cfg_parent], help="Create starter config.json.")
+    p_cinit.add_argument("--force", action="store_true")
+    p_cset = csub.add_parser("set", parents=[cfg_parent], help="Set a configuration value in config.json.")
+    p_cset.add_argument("key")
+    p_cset.add_argument("value")
+    p_cunset = csub.add_parser("unset", parents=[cfg_parent], help="Remove a configuration key override.")
+    p_cunset.add_argument("key")
+
+    p_mcp = sub.add_parser(
+        "mcp-config",
+        parents=[cfg_parent],
+        help="Print ready-to-paste MCP client configuration snippet.",
+    )
+    p_mcp.add_argument("--client", choices=SUPPORTED_CLIENTS, default="antigravity")
+    p_mcp.add_argument("--name", default=DEFAULT_SERVER_NAME, help="MCP server name in client config.")
+    p_mcp.add_argument("--command", default=None, help="Override executable path.")
+    p_mcp.add_argument("--schema", choices=("v1", "v2"), default="v2", help="OpenCode schema version.")
+
+    p_inst = sub.add_parser(
+        "install-mcp",
+        parents=[cfg_parent],
+        help="Safely register colab-local-mcp in an MCP client config (creates automatic backup).",
+    )
+    p_inst.add_argument("--client", choices=SUPPORTED_CLIENTS, required=True)
+    p_inst.add_argument("--name", default=DEFAULT_SERVER_NAME)
+    p_inst.add_argument("--command", default=None, help="Override executable path.")
+    p_inst.add_argument("--config-path", default=None, help="Override client config file path.")
+    p_inst.add_argument("--schema", choices=("auto", "v1", "v2"), default="auto", help="OpenCode schema mode.")
+    p_inst.add_argument("--replace", action="store_true", help="Overwrite an existing conflicting registration.")
+    p_inst.add_argument("--dry-run", action="store_true", help="Preview changes without modifying disk.")
+
+    p_uninst = sub.add_parser(
+        "uninstall-mcp",
+        parents=[cfg_parent],
+        help="Safely remove colab-local-mcp from an MCP client config.",
+    )
+    p_uninst.add_argument("--client", choices=SUPPORTED_CLIENTS, required=True)
+    p_uninst.add_argument("--name", default=DEFAULT_SERVER_NAME)
+    p_uninst.add_argument("--config-path", default=None, help="Override client config file path.")
+    p_uninst.add_argument("--dry-run", action="store_true", help="Preview removal without modifying disk.")
+
+    return ap
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+
     # Zero arguments: immediately start stdio MCP server (backwards-compatible default)
     if not raw_argv:
         _configure_logging()
+        if sys.stdin.isatty():
+            sys.stderr.write(
+                f"colab-local-mcp {__version__}: waiting for MCP JSON-RPC requests on stdio.\n"
+                "Tip: Run `colab-local-mcp doctor` to check setup, `colab-local-mcp auth login` to sign in,\n"
+                "     `colab-local-mcp install-mcp --client antigravity` to register, or `--help` for all commands.\n"
+            )
+            sys.stderr.flush()
         server = create_server()
         server.run(transport="stdio")
         return 0
 
-    ap = argparse.ArgumentParser(
-        prog="colab-local-mcp",
-        description="Local Google Colab + Drive MCP server and configuration utility.",
-    )
-    ap.add_argument("--config", default=None, help="Override config.json path.")
-    sub = ap.add_subparsers(dest="cmd", required=True)
-
-    sub.add_parser("serve", help="Run the stdio MCP server (default when invoked with no arguments).")
-
-    p_cfg = sub.add_parser("config", help="View or edit colab-local-mcp configuration.")
-    csub = p_cfg.add_subparsers(dest="ccmd", required=True)
-    csub.add_parser("show", help="Show active merged configuration.")
-    csub.add_parser("path", help="Print active config.json path.")
-    csub.add_parser("keys", help="List supported configuration keys and environment variables.")
-    p_cinit = csub.add_parser("init", help="Create starter config.json.")
-    p_cinit.add_argument("--force", action="store_true")
-    p_cset = csub.add_parser("set", help="Set a configuration value in config.json.")
-    p_cset.add_argument("key")
-    p_cset.add_argument("value")
-    p_cunset = csub.add_parser("unset", help="Remove a configuration key override.")
-    p_cunset.add_argument("key")
-
-    p_mcp = sub.add_parser("mcp-config", help="Print ready-to-paste MCP client configuration snippet.")
-    p_mcp.add_argument("--client", choices=("antigravity", "codex", "opencode", "claude", "cursor"), default="antigravity")
-    p_mcp.add_argument("--command", default=None)
-
+    ap = _build_parser()
     args = ap.parse_args(raw_argv)
+    cfg_arg: str | None = getattr(args, "config", None)
 
     if args.cmd == "serve":
         _configure_logging()
-        cfg = load_config(args.config)
+        cfg = load_config(cfg_arg)
         server = create_server(config=cfg)
         server.run(transport="stdio")
         return 0
 
-    if args.cmd == "mcp-config":
-        cmd = args.command or _resolve_mcp_command()
-        print(_render_mcp_snippet(args.client, cmd))
+    if args.cmd == "doctor":
+        report = _run_doctor(cfg_arg, offline=args.offline)
+        if args.json:
+            print(_dump_json(report))
+        else:
+            _print_doctor_human(report)
+        return 0 if report["ok"] else 1
+
+    if args.cmd == "auth":
+        from colab_local_mcp.manager import ColabManager
+
+        cfg = load_config(cfg_arg)
+        mgr = ColabManager(config=cfg)
+        if args.acmd == "status":
+            res = mgr.auth_status()
+            print(_dump_json(res))
+            return 0 if res.get("authenticated") else 1
+        if args.acmd == "login":
+            start = mgr.auth_login_start(open_browser=not args.no_browser)
+            print(f"Open this URL in your browser to authorize Google Colab:\n  {start['auth_url']}\n", file=sys.stderr)
+            code = args.code
+            if not code:
+                if not sys.stdin.isatty():
+                    print(
+                        _dump_json(
+                            {
+                                "ok": False,
+                                "error": "Non-interactive stdin; pass `--code <AUTHORIZATION_CODE>` or run in a TTY.",
+                                "auth_url": start["auth_url"],
+                            }
+                        )
+                    )
+                    return 2
+                code = input("Paste the authorization code here: ").strip()
+            done = mgr.auth_login_complete(code)
+            print(_dump_json(done))
+            return 0 if done.get("authenticated") else 1
+
+    if args.cmd == "sessions":
+        from colab_local_mcp.manager import ColabManager
+
+        cfg = load_config(cfg_arg)
+        mgr = ColabManager(config=cfg)
+        print(_dump_json(mgr.list_sessions()))
         return 0
+
+    if args.cmd == "usage":
+        from colab_local_mcp.manager import ColabManager
+
+        cfg = load_config(cfg_arg)
+        mgr = ColabManager(config=cfg)
+        print(_dump_json(mgr.get_usage()))
+        return 0
+
+    if args.cmd == "mcp-config":
+        cmd = resolve_executable("colab-local-mcp", explicit=args.command)
+        mcp_args = _build_mcp_args(cfg_arg)
+        print(
+            render_snippet(
+                client=args.client,
+                server_name=args.name,
+                command=cmd,
+                args=mcp_args,
+                opencode_schema=args.schema,
+                codex_startup_timeout_sec=CODEX_STARTUP_TIMEOUT_SEC if args.client == "codex" else None,
+                codex_tool_timeout_sec=CODEX_TOOL_TIMEOUT_SEC if args.client == "codex" else None,
+            ),
+            end="" if args.client == "codex" else "\n",
+        )
+        return 0
+
+    if args.cmd == "install-mcp":
+        cmd = resolve_executable("colab-local-mcp", explicit=args.command)
+        mcp_args = _build_mcp_args(cfg_arg)
+        res = install_mcp_client(
+            client=args.client,
+            server_name=args.name,
+            command=cmd,
+            args=mcp_args,
+            config_path=args.config_path,
+            opencode_schema=args.schema,
+            codex_startup_timeout_sec=CODEX_STARTUP_TIMEOUT_SEC if args.client == "codex" else None,
+            codex_tool_timeout_sec=CODEX_TOOL_TIMEOUT_SEC if args.client == "codex" else None,
+            replace=args.replace,
+            dry_run=args.dry_run,
+        )
+        print(_dump_json(res.to_dict()))
+        return 0 if res.ok else 1
+
+    if args.cmd == "uninstall-mcp":
+        res = uninstall_mcp_client(
+            client=args.client,
+            server_name=args.name,
+            config_path=args.config_path,
+            dry_run=args.dry_run,
+        )
+        print(_dump_json(res.to_dict()))
+        return 0 if res.ok else 1
 
     if args.cmd == "config":
         if args.ccmd == "path":
-            print(str(resolve_config_path(args.config)))
+            print(str(resolve_config_path(cfg_arg)))
             return 0
         if args.ccmd == "keys":
             print(json.dumps(CONFIG_SCHEMA, indent=2, ensure_ascii=False))
             return 0
         if args.ccmd == "show":
-            print(json.dumps(load_config(args.config).to_dict(), indent=2, ensure_ascii=False))
+            print(json.dumps(load_config(cfg_arg).to_dict(), indent=2, ensure_ascii=False))
             return 0
         if args.ccmd == "init":
-            path = init_config(args.config, force=args.force)
+            path = init_config(cfg_arg, force=args.force)
             print(json.dumps({"ok": True, "config_file": str(path)}, indent=2))
             return 0
         if args.ccmd == "set":
-            path, val = set_config_value(args.key, args.value, args.config)
+            path, val = set_config_value(args.key, args.value, cfg_arg)
             print(json.dumps({"ok": True, "config_file": str(path), "key": args.key, "value": val}, indent=2))
             return 0
         if args.ccmd == "unset":
-            path = unset_config_value(args.key, args.config)
+            path = unset_config_value(args.key, cfg_arg)
             print(json.dumps({"ok": True, "config_file": str(path), "unset": args.key}, indent=2))
             return 0
 

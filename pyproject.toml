@@ -1,6 +1,6 @@
 [project]
 name = "colab-local-mcp"
-version = "0.2.0"
+version = "0.3.0"
 description = "Local MCP server connecting AI agents to Google Colab runtimes, browser Colab UI, native Google Drive mounting, VM GCP auth, and async GPU/CPU jobs."
 readme = "README.md"
 license = { file = "LICENSE" }

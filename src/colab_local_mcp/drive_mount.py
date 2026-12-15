@@ -34,7 +34,7 @@ from colab_cli.utils import get_status_code, render_display_data
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MOUNT_TIMEOUT_SEC = 600.0
+DEFAULT_MOUNT_TIMEOUT_SEC: Optional[float] = None
 DEFAULT_FAST_WAIT_SEC = 25.0
 URL_PATTERN = re.compile(r"https://[^\s'\"<>\]\)]+")
 
@@ -110,7 +110,7 @@ class DriveMountManager:
         self,
         runtime_factory: Optional[Callable[[SessionState], ColabRuntime]] = None,
         browser_opener: Optional[Callable[[str], bool]] = None,
-        confirm_timeout_sec: float = DEFAULT_MOUNT_TIMEOUT_SEC,
+        confirm_timeout_sec: Optional[float] = DEFAULT_MOUNT_TIMEOUT_SEC,
     ) -> None:
         self._runtime_factory = runtime_factory or self._default_runtime_factory
         self._browser_opener = browser_opener or (lambda u: bool(webbrowser.open(u)))
@@ -260,8 +260,12 @@ class DriveMountManager:
                         pending.auth_event.set()
 
                         # Wait until user calls complete_mount() or cancel_mount()
-                        deadline = time.monotonic() + self._confirm_timeout_sec
-                        while time.monotonic() < deadline:
+                        deadline = (
+                            None
+                            if self._confirm_timeout_sec is None
+                            else time.monotonic() + self._confirm_timeout_sec
+                        )
+                        while deadline is None or time.monotonic() < deadline:
                             if pending.cancel_event.is_set():
                                 pending.propagation_ok = False
                                 pending.error = "Drive mount cancelled by user."
@@ -271,7 +275,7 @@ class DriveMountManager:
                         else:
                             pending.propagation_ok = False
                             pending.error = (
-                                f"Timed out after {int(self._confirm_timeout_sec)}s "
+                                f"Timed out after {int(self._confirm_timeout_sec or 0)}s "
                                 "waiting for Drive authorization confirmation."
                             )
                             return True
@@ -393,7 +397,7 @@ class DriveMountManager:
     def complete_mount(
         self,
         session_name: str,
-        timeout_seconds: float = 120.0,
+        timeout_seconds: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Signal that the user approved Google Drive consent and await mount completion."""
         with self._lock:
@@ -411,14 +415,15 @@ class DriveMountManager:
             }
 
         pending.confirm_event.set()
-        finished = pending.done_event.wait(timeout=max(1.0, timeout_seconds))
+        wait_timeout = None if timeout_seconds is None else max(1.0, float(timeout_seconds))
+        finished = pending.done_event.wait(timeout=wait_timeout)
         if not finished:
             return {
                 "status": "timeout",
                 "session": session_name,
                 "mount_path": pending.mount_path,
                 "error": (
-                    f"Timed out after {timeout_seconds:.0f}s waiting for `drive.mount` "
+                    f"Timed out after {float(timeout_seconds or 0):.0f}s waiting for `drive.mount` "
                     "to complete on the Colab kernel."
                 ),
             }
@@ -484,7 +489,7 @@ class GcpAuthManager:
         self,
         runtime_factory: Optional[Callable[[SessionState], ColabRuntime]] = None,
         browser_opener: Optional[Callable[[str], bool]] = None,
-        timeout_sec: float = DEFAULT_MOUNT_TIMEOUT_SEC,
+        timeout_sec: Optional[float] = DEFAULT_MOUNT_TIMEOUT_SEC,
     ) -> None:
         self._runtime_factory = runtime_factory or DriveMountManager._default_runtime_factory
         self._browser_opener = browser_opener or (lambda u: bool(webbrowser.open(u)))
@@ -557,8 +562,12 @@ class GcpAuthManager:
                             pending.browser_opened = False
                 pending.prompt_event.set()
 
-                deadline = time.monotonic() + self._timeout_sec
-                while time.monotonic() < deadline:
+                deadline = (
+                    None
+                    if self._timeout_sec is None
+                    else time.monotonic() + self._timeout_sec
+                )
+                while deadline is None or time.monotonic() < deadline:
                     if pending.cancel_event.is_set():
                         return ""
                     if pending.code_event.wait(timeout=0.25):
@@ -635,7 +644,7 @@ class GcpAuthManager:
         self,
         session_name: str,
         verification_code: str,
-        timeout_seconds: float = 90.0,
+        timeout_seconds: Optional[float] = None,
     ) -> Dict[str, Any]:
         with self._lock:
             pending = self._pending.get(session_name)
@@ -647,14 +656,15 @@ class GcpAuthManager:
             }
         pending.verification_code = verification_code.strip()
         pending.code_event.set()
-        finished = pending.done_event.wait(timeout=max(1.0, timeout_seconds))
+        wait_timeout = None if timeout_seconds is None else max(1.0, float(timeout_seconds))
+        finished = pending.done_event.wait(timeout=wait_timeout)
         with self._lock:
             self._pending.pop(session_name, None)
         if not finished:
             return {
                 "status": "timeout",
                 "session": session_name,
-                "error": f"Timed out after {timeout_seconds:.0f}s waiting for GCP auth to finish.",
+                "error": f"Timed out after {float(timeout_seconds or 0):.0f}s waiting for GCP auth to finish.",
             }
         if pending.error:
             return {

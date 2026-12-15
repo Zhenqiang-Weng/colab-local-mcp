@@ -320,3 +320,78 @@ def test_background_job_runner_executes_locally_in_sandbox(tmp_path, monkeypatch
     cancelled = mgr.job_cancel("sleeper", session="jobsess")
     assert cancelled["status"] == "cancelled"
 
+
+def test_stop_session_preserves_state_when_unassign_fails(tmp_path):
+    store = StateStore(str(tmp_path / "sessions.json"))
+    client = FakeColabClient()
+
+    def failing_unassign(_endpoint: str) -> None:
+        raise RuntimeError("HTTP 503 temporary backend failure")
+
+    client.unassign = failing_unassign  # type: ignore[method-assign]
+
+    mgr = ColabManager(
+        state_store=store,
+        client_factory=lambda: client,
+        runtime_factory=lambda _s: FakeRuntime(lambda _c: []),
+        plots_dir=str(tmp_path / "plots"),
+    )
+    mgr.create_session("billable")
+    assert store.get("billable") is not None
+
+    res = mgr.stop_session("billable")
+    assert res["ok"] is False
+    assert res["status"] == "stop_unconfirmed"
+    # Local state must NOT be deleted when remote termination failed
+    assert store.get("billable") is not None
+
+    # A 404 / not-found response confirms the remote VM is already gone and prunes local state
+    def gone_unassign(_endpoint: str) -> None:
+        raise RuntimeError("HTTP 404 assignment not found")
+
+    client.unassign = gone_unassign  # type: ignore[method-assign]
+    res2 = mgr.stop_session("billable")
+    assert res2["ok"] is True
+    assert res2["status"] == "stopped"
+    assert store.get("billable") is None
+
+
+def test_duplicate_session_error_and_config_defaults(tmp_path):
+    from colab_local_mcp.config import ColabMcpConfig
+
+    store = StateStore(str(tmp_path / "sessions.json"))
+    client = FakeColabClient()
+    observed_timeouts: List[Any] = []
+
+    class CapturingRuntime(FakeRuntime):
+        def execute_code(self, code: str, allow_stdin: bool = False, timeout=None):
+            observed_timeouts.append(timeout)
+            return self._handler(code)
+
+    cfg = ColabMcpConfig(
+        drive_mount_path="/content/custom-drive",
+        default_exec_timeout_s=None,
+        auto_detect_system_proxy=False,
+    )
+    mgr = ColabManager(
+        config=cfg,
+        state_store=store,
+        client_factory=lambda: client,
+        runtime_factory=lambda _s: CapturingRuntime(lambda _c: []),
+        plots_dir=str(tmp_path / "plots"),
+    )
+    mgr.create_session("dup")
+    with pytest.raises(ValueError) as exc_info:
+        mgr.create_session("dup")
+    assert "reuse_if_exists=True" in str(exc_info.value)
+    assert "colab_session_ensure" not in str(exc_info.value)
+
+    # Default exec timeout is None (unlimited)
+    mgr.exec_code("print(1)", session="dup")
+    assert observed_timeouts[-1] is None
+
+    # Explicit numeric timeout is forwarded
+    mgr.exec_code("print(2)", session="dup", timeout_seconds=42.0)
+    assert observed_timeouts[-1] == 42.0
+
+

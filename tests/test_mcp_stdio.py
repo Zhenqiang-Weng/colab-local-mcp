@@ -1,8 +1,9 @@
-"""End-to-end MCP stdio transport integration test against the real server binary."""
+"""CI-safe offline end-to-end MCP stdio transport test."""
 
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -44,11 +45,18 @@ EXPECTED_TOOLS = {
 
 
 @pytest.mark.asyncio
-async def test_mcp_stdio_server_lists_tools_and_handles_readonly_calls():
-    venv_bin = Path(sys.executable).parent / "colab-local-mcp"
-    assert venv_bin.is_file(), f"Missing entry point script at {venv_bin}"
+async def test_mcp_stdio_server_lists_all_tools_offline(tmp_path: Path) -> None:
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else src_dir
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text('{"auto_detect_system_proxy": false}\n', encoding="utf-8")
 
-    params = StdioServerParameters(command=str(venv_bin), args=[])
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "colab_local_mcp.server", "serve", "--config", str(cfg_file)],
+        env=env,
+    )
     async with stdio_client(params) as (read_stream, write_stream):
         async with ClientSession(read_stream, write_stream) as session:
             init_res = await session.initialize()
@@ -56,22 +64,13 @@ async def test_mcp_stdio_server_lists_tools_and_handles_readonly_calls():
 
             tools_res = await session.list_tools()
             tool_names = {t.name for t in tools_res.tools}
-            assert EXPECTED_TOOLS.issubset(tool_names)
-            assert len(tool_names) == len(EXPECTED_TOOLS)
+            assert tool_names == EXPECTED_TOOLS
 
-            # Live read-only calls verifying Keychain + macOS proxy + Colab API over stdio
-            auth_res = await session.call_tool("colab_auth_status", {})
-            assert auth_res.content
-            auth_payload = json.loads(auth_res.content[0].text)
-            assert auth_payload["authenticated"] is True
-            assert auth_payload.get("email")
-
-            usage_res = await session.call_tool("colab_usage", {})
-            usage_payload = json.loads(usage_res.content[0].text)
-            assert usage_payload["status"] == "ok"
-            assert "usage" in usage_payload
-
-            list_res = await session.call_tool("colab_session_list", {})
-            list_payload = json.loads(list_res.content[0].text)
-            assert "sessions" in list_payload
-            assert "unattached_remote_assignments" in list_payload
+            # Pure offline validation check (never calls Google API or OS keychain)
+            err_res = await session.call_tool(
+                "colab_auth_login_complete", {"authorization_code": "   "}
+            )
+            assert err_res.content
+            payload = json.loads(err_res.content[0].text)
+            assert payload["ok"] is False
+            assert payload["error_type"] == "ValueError"
