@@ -4,6 +4,8 @@
 
 [English](README.md) | [中文](README_zh.md)
 
+![colab-local-mcp](docs/social-preview.png)
+
 **Give any AI coding agent direct access to Google Colab GPUs/TPUs (`T4`, `L4`, `G4`, `A100`, `H100`, `v5e1`, `v6e1`), live browser Colab UI, native Google Drive mounting, VM GCP auth, and detached long-running jobs — in 60 seconds.**
 
 28 MCP tools built on [`google-colab-cli`](https://pypi.org/project/google-colab-cli/) and the official [`mcp`](https://pypi.org/project/mcp/) Python SDK (supports both `mcp` 2.x `MCPServer` and `mcp` 1.x `FastMCP`). Works with **Antigravity**, **Codex CLI**, **Claude Code**, **Cursor**, and **OpenCode**.

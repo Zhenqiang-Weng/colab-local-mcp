@@ -4,6 +4,8 @@
 
 [English](README.md) | [中文](README_zh.md)
 
+![colab-local-mcp](docs/social-preview.png)
+
 **60 秒让任意 AI 编程 Agent 直连 Google Colab GPU/TPU（`T4`、`L4`、`G4`、`A100`、`H100`、`v5e1`、`v6e1`）、浏览器 Colab 界面、原生 Google Drive 挂载、VM 内 GCP 认证与后台长任务。**
 
 内置 `28` 个 MCP 工具，基于官方 [`google-colab-cli`](https://pypi.org/project/google-colab-cli/) 与 [`mcp`](https://pypi.org/project/mcp/) Python SDK 构建（同时兼容 `mcp` 2.x `MCPServer` 与 1.x `FastMCP`）。开箱支持 **Antigravity**、**Codex CLI**、**Claude Code**、**Cursor** 和 **OpenCode**。
