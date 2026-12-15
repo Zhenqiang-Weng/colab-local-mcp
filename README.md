@@ -6,6 +6,8 @@
 
 [![CI](https://github.com/Zhenqiang-Weng/colab-local-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Zhenqiang-Weng/colab-local-mcp/actions/workflows/ci.yml) [![colab-local-mcp MCP server](https://glama.ai/mcp/servers/Zhenqiang-Weng/colab-local-mcp/badges/score.svg)](https://glama.ai/mcp/servers/Zhenqiang-Weng/colab-local-mcp)
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-zhenqiang-weng-colab-local-mcp-a5515a2d/badge.svg)](https://www.tensorblock.co/mcp/servers/github-zhenqiang-weng-colab-local-mcp-a5515a2d)
+
 ![colab-local-mcp](docs/social-preview.png)
 
 **Give any AI coding agent direct access to Google Colab GPUs/TPUs (`T4`, `L4`, `G4`, `A100`, `H100`, `v5e1`, `v6e1`), live browser Colab UI, native Google Drive mounting, VM GCP auth, and detached long-running jobs — in 60 seconds.**

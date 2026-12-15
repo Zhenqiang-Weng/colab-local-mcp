@@ -6,6 +6,8 @@
 
 [![CI](https://github.com/Zhenqiang-Weng/colab-local-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Zhenqiang-Weng/colab-local-mcp/actions/workflows/ci.yml) [![colab-local-mcp MCP server](https://glama.ai/mcp/servers/Zhenqiang-Weng/colab-local-mcp/badges/score.svg)](https://glama.ai/mcp/servers/Zhenqiang-Weng/colab-local-mcp)
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-zhenqiang-weng-colab-local-mcp-a5515a2d/badge.svg)](https://www.tensorblock.co/mcp/servers/github-zhenqiang-weng-colab-local-mcp-a5515a2d)
+
 ![colab-local-mcp](docs/social-preview.png)
 
 **60 秒让任意 AI 编程 Agent 直连 Google Colab GPU/TPU（`T4`、`L4`、`G4`、`A100`、`H100`、`v5e1`、`v6e1`）、浏览器 Colab 界面、原生 Google Drive 挂载、VM 内 GCP 认证与后台长任务。**
