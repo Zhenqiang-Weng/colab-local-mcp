@@ -1,0 +1,16 @@
+{
+  "auth_provider": "oauth2",
+  "oauth_config_path": null,
+  "colab_host": "https://colab.research.google.com",
+  "drive_mount_path": "/content/drive",
+  "drive_allowed_prefix": null,
+  "plots_dir": "~/.config/colab-local-mcp/plots",
+  "max_output_chars": 30000,
+  "remote_jobs_root": "/content/.colab_mcp_jobs",
+  "auto_detect_system_proxy": true,
+  "http_proxy": null,
+  "https_proxy": null,
+  "default_exec_timeout_s": 120.0,
+  "drive_mount_timeout_s": 600.0,
+  "token_refresh_margin_minutes": 5.0
+}
