@@ -4,6 +4,8 @@
 
 [English](README.md) | [中文](README_zh.md)
 
+[![CI](https://github.com/Zhenqiang-Weng/colab-local-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Zhenqiang-Weng/colab-local-mcp/actions/workflows/ci.yml) [![colab-local-mcp MCP server](https://glama.ai/mcp/servers/Zhenqiang-Weng/colab-local-mcp/badges/score.svg)](https://glama.ai/mcp/servers/Zhenqiang-Weng/colab-local-mcp)
+
 ![colab-local-mcp](docs/social-preview.png)
 
 **60 秒让任意 AI 编程 Agent 直连 Google Colab GPU/TPU（`T4`、`L4`、`G4`、`A100`、`H100`、`v5e1`、`v6e1`）、浏览器 Colab 界面、原生 Google Drive 挂载、VM 内 GCP 认证与后台长任务。**
@@ -127,6 +129,13 @@ uv sync --python 3.12
 uv run pytest -v                          # 离线单元测试 + MCP stdio 协议测试（CI 安全）
 COLAB_MCP_LIVE_TESTS=1 uv run pytest -v   # 附加真实 Google Colab 只读联调测试
 ```
+
+## 在 Glama 上浏览与测试
+
+访问 [Glama MCP 服务器页面](https://glama.ai/mcp/servers/Zhenqiang-Weng/colab-local-mcp) 即可：
+
+- 浏览全部工具定义并查看质量评分
+- 使用 [MCP Inspector](https://glama.ai/mcp/inspector) 在线检查工具结构
 
 ## 许可证
 

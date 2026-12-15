@@ -4,6 +4,8 @@
 
 [English](README.md) | [中文](README_zh.md)
 
+[![CI](https://github.com/Zhenqiang-Weng/colab-local-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Zhenqiang-Weng/colab-local-mcp/actions/workflows/ci.yml) [![colab-local-mcp MCP server](https://glama.ai/mcp/servers/Zhenqiang-Weng/colab-local-mcp/badges/score.svg)](https://glama.ai/mcp/servers/Zhenqiang-Weng/colab-local-mcp)
+
 ![colab-local-mcp](docs/social-preview.png)
 
 **Give any AI coding agent direct access to Google Colab GPUs/TPUs (`T4`, `L4`, `G4`, `A100`, `H100`, `v5e1`, `v6e1`), live browser Colab UI, native Google Drive mounting, VM GCP auth, and detached long-running jobs — in 60 seconds.**
@@ -127,6 +129,13 @@ uv sync --python 3.12
 uv run pytest -v                          # Offline unit + stdio MCP suite (CI-safe)
 COLAB_MCP_LIVE_TESTS=1 uv run pytest -v   # Includes live Google Colab read-only checks
 ```
+
+## Inspect on Glama
+
+View `colab-local-mcp` on the [Glama MCP Server Directory](https://glama.ai/mcp/servers/Zhenqiang-Weng/colab-local-mcp) to:
+
+- browse the server's tools and check its quality score
+- test the server online using [MCP Inspector](https://glama.ai/mcp/inspector)
 
 ## License
 
